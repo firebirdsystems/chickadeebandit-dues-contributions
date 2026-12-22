@@ -328,6 +328,7 @@ import {
   safeParse, isDuesEligibleMember, allocTotal, memberDuesStatus,
   periodSourceRefId, wantsDueDateEntry, dueDateRetractionReason,
   dueDateInputsChanged, periodReviewTitle, periodDueSummary, failureLine, outcomeUnknown, paymentFailureLine,
+  makeRowReader,
 } from "./logic.js";
 
 const CONTEXT         = window.__CONTEXT_URL     ?? "";
@@ -559,11 +560,18 @@ function fmtDate(iso) {
 }
 
 // ── Data loading (D1) ────────────────────────────────────────────────────────
+// Every payment: balances are added up from these rows, so one left out shows a
+// member who paid as owing.
+const readPayments = makeRowReader(
+  async () => (await db("SELECT * FROM app_dues_contributions__payments ORDER BY recorded_at DESC")).rows,
+  async (after, limit) => (await db("SELECT * FROM app_dues_contributions__payments WHERE id > ? ORDER BY id LIMIT ?", [after, limit])).rows
+);
+
 async function loadData() {
   if (DEMO) { data = getDemoData(); return; }
   const [perRows, payRows, assRows, setRows] = await Promise.all([
     db("SELECT * FROM app_dues_contributions__periods ORDER BY created_at DESC LIMIT 500"),
-    db("SELECT * FROM app_dues_contributions__payments ORDER BY recorded_at DESC LIMIT 5000"),
+    readPayments(),
     db("SELECT * FROM app_dues_contributions__assessments ORDER BY created_at DESC LIMIT 500"),
     db("SELECT value FROM app_dues_contributions__settings WHERE key = 'board_group_id'"),
   ]);
@@ -575,10 +583,11 @@ async function loadData() {
     reconciliation: safeParse(r.reconciliation, null),
     closedAt: r.closed_at ?? null, closedById: r.closed_by_id ?? null, createdAt: r.created_at,
   }));
-  data.payments = (payRows.rows ?? []).map(r => ({
+  // Newest first here too: payments read a page at a time come in id order.
+  data.payments = (payRows ?? []).map(r => ({
     id: r.id, periodId: r.period_id, memberId: r.member_id, amountCents: r.amount_cents ?? 0,
     date: r.date, postingStatus: r.posting_status, recordedById: r.recorded_by_id, recordedAt: r.recorded_at,
-  }));
+  })).sort((a, b) => String(b.recordedAt).localeCompare(String(a.recordedAt)));
   data.assessments = (assRows.rows ?? []).map(r => ({
     id: r.id, label: r.label, amountCents: r.amount_cents ?? 0, dueDate: r.due_date ?? null,
     memberIds: safeParse(r.member_ids, ["all"]), createdAt: r.created_at,

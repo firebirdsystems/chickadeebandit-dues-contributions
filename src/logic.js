@@ -237,3 +237,35 @@ export function failureLine(e, { action, thing, found, guarded = false } = {}) {
   if (found === true || e?.status === 409) return `This ${thing} was changed by someone else — check it first.`;
   return `Couldn’t ${action} — try again.`;
 }
+
+/**
+ * A reader for a table that may outgrow one answer. The hub refuses a read of
+ * more than 5,000 rows or 2 MB (HTTP 413), and a refused read shows nothing at
+ * all. `whole()` asks for everything at once, as the page always has; once that
+ * is refused, `page(afterId, limit)` is asked for the rows in id order, a page
+ * at a time, and from then on. A page that is itself too large is asked for
+ * again at half the size. Paged rows come back in id order: sort them.
+ */
+export function makeRowReader(whole, page, size = 1000) {
+  let fits = true;
+  return async () => {
+    if (fits) {
+      try { return await whole(); } catch (err) {
+        if (err?.status !== 413) throw err;
+        fits = false;
+      }
+    }
+    const rows = [];
+    for (let after = ""; ;) {
+      let got;
+      try { got = await page(after, size); } catch (err) {
+        if (err?.status !== 413 || size <= 1) throw err;
+        size = Math.floor(size / 2);
+        continue;
+      }
+      rows.push(...got);
+      if (got.length < size) return rows;
+      after = got[got.length - 1].id;
+    }
+  };
+}
