@@ -47,6 +47,8 @@ describe("money and dates", () => {
     expect(toCents("12.34")).toBe(1234);
     expect(toCents("19.99")).toBe(1999); // 19.99 * 100 is 1998.9999…
     expect(toCents("0.29")).toBe(29);    // 0.29 * 100 is 28.9999…
+    expect(toCents("0")).toBe(0);
+    for (const blank of ["", "  ", null, undefined]) expect(toCents(blank), String(blank)).toBeNaN(); // not $0
     expect(toCents("abc")).toBeNaN();
     expect(toCents("Infinity")).toBeNaN();
   });

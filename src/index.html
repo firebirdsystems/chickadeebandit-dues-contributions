@@ -468,7 +468,6 @@ async function rereadPeriod(periodId) {
       const period = data.periods.find(p => p.id === periodId);
       if (period) Object.assign(period, periodFields(row));
     }
-    _statsCache = { key: null, stats: null };
     render();
   } catch (e) { console.error(e); }
   return !!row;
@@ -590,16 +589,17 @@ function getMemberStatus(memberId, period) {
   return memberStatusInPeriod(paymentsIndex, period, memberId, hubToday());
 }
 
-let _statsCache = { key: null, stats: null };
-
 function getPeriodStats(period) {
-  const pmts = getPeriodPayments(period.id);
-  const skippedKey = getSkippedMemberIds(period).join(",");
-  const key = `${period.id}:${pmts.length}:${members.length}:${skippedKey}`;
-  if (_statsCache.key === key) return _statsCache.stats;
-  const stats = periodStats(paymentsIndex, period, members, hubToday());
-  _statsCache = { key, stats };
-  return stats;
+  return periodStats(paymentsIndex, period, members, hubToday());
+}
+
+// A blank amount is not $0: saved as one, everybody would show as paid.
+function duesFormStopped(form) {
+  const problem = periodFormProblem(form);
+  if (!problem) return false;
+  document.getElementById(problem === "label" ? "f-label" : "f-amount").focus();
+  if (problem === "amount") hubAlert("Enter the amount due per member. Enter 0 if nothing is due.");
+  return true;
 }
 
 // ── Render ─────────────────────────────────────────────────────────────────
@@ -867,8 +867,7 @@ window.submitNewPeriod = async function() {
   const amountCents = toCents(document.getElementById("f-amount").value);
   const due    = document.getElementById("f-due").value;
   const form = { label, amountCents, due };
-  const problem = periodFormProblem(form);
-  if (problem) { document.getElementById(problem === "label" ? "f-label" : "f-amount").focus(); return; }
+  if (duesFormStopped(form)) return;
 
   const dialog = modalEl;
   const btn = dialog?.querySelector(".btn-primary");
@@ -946,16 +945,15 @@ window.submitEditPeriod = async function(periodId) {
   const label  = document.getElementById("f-label").value.trim();
   const amountCents = toCents(document.getElementById("f-amount").value);
   const due    = document.getElementById("f-due").value;
-  if (!label) { document.getElementById("f-label").focus(); return; }
+  if (duesFormStopped({ label, amountCents })) return;
   const period = data.periods.find(p => p.id === periodId);
   if (!period) { closeModal(); hubAlert("This period has been removed."); return; }
 
   const btn = modalEl?.querySelector(".btn-primary");
   if (btn) { btn.disabled = true; btn.textContent = "Saving…"; }
-  const newAmountCents = Number.isInteger(amountCents) ? amountCents : period.amountDueCents;
   const prev = { ...period };
   try {
-    await finance("periods", updatePeriodRequest(period.id, { label, amountCents: newAmountCents, due }));
+    await finance("periods", updatePeriodRequest(period.id, { label, amountCents, due }));
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = "Save"; }
     console.error(e);
@@ -966,7 +964,7 @@ window.submitEditPeriod = async function(periodId) {
   // The edit is stored: the redraw and the event sit outside the write's try
   // so a failure in them is not reported as a failed save.
   period.label = label;
-  period.amountDueCents = newAmountCents;
+  period.amountDueCents = amountCents;
   period.dueDate = due || null;
   closeModal();
   try {
@@ -1060,7 +1058,6 @@ window.toggleMemberSkipped = async function(memberId) {
       action: "set_skipped_members", id: period.id, member_ids: skippedMemberIds,
     });
     period.skippedMemberIds = result.skipped_member_ids ?? skippedMemberIds;
-    _statsCache = { key: null, stats: null };
   } catch (e) {
     console.error(e);
     const found = e?.status === 404 || e?.status === 409 ? await rereadPeriod(period.id) : undefined;

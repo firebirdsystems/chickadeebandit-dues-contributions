@@ -280,8 +280,9 @@ export function fmtDollars(cents) {
   if (!Number.isFinite(n)) return "—";
   return (n / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
 }
+/** Dollars typed into a form as whole cents; NaN for an empty box, which is not $0. */
 export function toCents(value) {
-  const amount = Number(value);
+  const amount = String(value ?? "").trim() === "" ? NaN : Number(value);
   return Number.isFinite(amount) ? Math.round(amount * 100) : NaN;
 }
 export function centsInput(cents) { return (Number(cents ?? 0) / 100).toFixed(2); }
