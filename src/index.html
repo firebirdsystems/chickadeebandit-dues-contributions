@@ -325,10 +325,17 @@
 import { hubAlert, esc, hubConfirm, memberColor, initial, hubToday, glyph } from "/hub-sdk.js";
 import {
   canManageDues as _canManageDues,
-  safeParse, isDuesEligibleMember, allocTotal, memberDuesStatus,
-  periodSourceRefId, wantsDueDateEntry, dueDateRetractionReason,
-  dueDateInputsChanged, periodReviewTitle, periodDueSummary, failureLine, outcomeUnknown, paymentFailureLine,
-  makeRowReader,
+  allocTotal, wantsDueDateEntry, dueDateRetractionReason,
+  dueDateInputsChanged, failureLine, outcomeUnknown, paymentFailureLine, makeRowReader,
+  fmtDollars, toCents, centsInput, fmtDate,
+  periodFields, periodFromRow, paymentsFromRows, assessmentFromRow, periodsNewestFirst,
+  indexPayments, addPaymentToIndex, removePaymentFromIndex,
+  rosterMembers, memberStatusInPeriod, unpaidCount, periodStats, collectedPct,
+  getSkippedMemberIds, remainingCents, toggledSkippedIds, closePeriodDescription,
+  periodFormProblem, paymentFormProblem, assessmentFormProblem, savedAsFirstEntered,
+  createPeriodRequest, updatePeriodRequest, createdPeriod, createdPeriodFromRow, createPaymentRequest,
+  setAllocRuleField, allocRulesToSave, allocRulesIncomplete, setAllocationsRequest, insertAssessment,
+  periodOpenedPayload, periodClosedPayload, paymentRecordedPayload,
 } from "./logic.js";
 
 const CONTEXT         = window.__CONTEXT_URL     ?? "";
@@ -412,13 +419,7 @@ async function publishEvent(type, subjectId, payload = {}) {
  */
 async function announcePeriodDueDate(period) {
   if (!wantsDueDateEntry(period)) return;
-  await publishEvent("dues.period_opened", period.id, {
-    source_ref_id: periodSourceRefId(period.id),
-    label: period.label,
-    due_date: period.dueDate,
-    review_title: periodReviewTitle(period),
-    summary: periodDueSummary(period),
-  });
+  await publishEvent("dues.period_opened", period.id, periodOpenedPayload(period));
 }
 
 /**
@@ -435,13 +436,7 @@ async function announcePeriodDueDate(period) {
  * the event has always been published on close.
  */
 async function retractPeriodDueDate(period, reason, extra = {}) {
-  await publishEvent("dues.period_closed", period.id, {
-    source_ref_id: periodSourceRefId(period.id),
-    label: period.label,
-    due_date: period.dueDate ?? null,
-    reason,
-    ...extra,
-  });
+  await publishEvent("dues.period_closed", period.id, periodClosedPayload(period, reason, extra));
 }
 
 async function finance(resource, payload) {
@@ -471,14 +466,7 @@ async function rereadPeriod(periodId) {
       data.periods = data.periods.filter(p => p.id !== periodId);
     } else {
       const period = data.periods.find(p => p.id === periodId);
-      if (period) Object.assign(period, {
-        label: row.label, dueDate: row.due_date ?? null, amountDueCents: row.amount_due_cents ?? 0,
-        status: row.status ?? "open",
-        allocationRules: safeParse(row.allocation_rules, []),
-        skippedMemberIds: safeParse(row.skipped_member_ids, []),
-        reconciliation: safeParse(row.reconciliation, null),
-        closedAt: row.closed_at ?? null, closedById: row.closed_by_id ?? null,
-      });
+      if (period) Object.assign(period, periodFields(row));
     }
     _statsCache = { key: null, stats: null };
     render();
@@ -487,45 +475,12 @@ async function rereadPeriod(periodId) {
 }
 
 // ── Indexes (rebuilt once after load; updated incrementally on mutations) ──
-let membersMap            = new Map(); // id → member
-let paymentsByPeriod      = new Map(); // periodId → Payment[]
-let paymentsByPeriodMember = new Map(); // periodId → Map(memberId → Payment[])
+let membersMap    = new Map(); // id → member
+let paymentsIndex = indexPayments([]);
 
 function rebuildIndexes() {
   membersMap = new Map(members.map(m => [m.id, m]));
-  paymentsByPeriod = new Map();
-  paymentsByPeriodMember = new Map();
-  for (const p of data.payments) {
-    if (!paymentsByPeriod.has(p.periodId)) paymentsByPeriod.set(p.periodId, []);
-    paymentsByPeriod.get(p.periodId).push(p);
-    if (!paymentsByPeriodMember.has(p.periodId)) paymentsByPeriodMember.set(p.periodId, new Map());
-    const byMember = paymentsByPeriodMember.get(p.periodId);
-    if (!byMember.has(p.memberId)) byMember.set(p.memberId, []);
-    byMember.get(p.memberId).push(p);
-  }
-}
-
-function addPaymentToIndex(payment) {
-  const { periodId, memberId } = payment;
-  if (!paymentsByPeriod.has(periodId)) paymentsByPeriod.set(periodId, []);
-  paymentsByPeriod.get(periodId).push(payment);
-  if (!paymentsByPeriodMember.has(periodId)) paymentsByPeriodMember.set(periodId, new Map());
-  const byMember = paymentsByPeriodMember.get(periodId);
-  if (!byMember.has(memberId)) byMember.set(memberId, []);
-  byMember.get(memberId).push(payment);
-}
-
-function removePaymentFromIndex(paymentId, periodId, memberId) {
-  const periodList = paymentsByPeriod.get(periodId);
-  if (periodList) {
-    const i = periodList.findIndex(p => p.id === paymentId);
-    if (i !== -1) periodList.splice(i, 1);
-  }
-  const memberList = paymentsByPeriodMember.get(periodId)?.get(memberId);
-  if (memberList) {
-    const i = memberList.findIndex(p => p.id === paymentId);
-    if (i !== -1) memberList.splice(i, 1);
-  }
+  paymentsIndex = indexPayments(data.payments);
 }
 
 // ── Modal ──────────────────────────────────────────────────────────────────
@@ -540,24 +495,6 @@ function openModal(html) {
 }
 function closeModal() { modalEl?.remove(); modalEl = null; }
 window.closeModal = closeModal;
-
-// ── Formatting ─────────────────────────────────────────────────────────────
-function fmtDollars(cents) {
-  if (cents == null || cents === "") return "—";
-  const n = Number(cents);
-  if (!Number.isFinite(n)) return "—";
-  return (n / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
-}
-function toCents(value) {
-  const amount = Number(value);
-  return Number.isFinite(amount) ? Math.round(amount * 100) : NaN;
-}
-function centsInput(cents) { return (Number(cents ?? 0) / 100).toFixed(2); }
-function fmtDate(iso) {
-  if (!iso) return "—";
-  const [y, m, d] = iso.split("-");
-  return `${m}/${d}/${y}`;
-}
 
 // ── Data loading (D1) ────────────────────────────────────────────────────────
 // Every payment: balances are added up from these rows, so one left out shows a
@@ -575,23 +512,9 @@ async function loadData() {
     db("SELECT * FROM app_dues_contributions__assessments ORDER BY created_at DESC LIMIT 500"),
     db("SELECT value FROM app_dues_contributions__settings WHERE key = 'board_group_id'"),
   ]);
-  data.periods = (perRows.rows ?? []).map(r => ({
-    id: r.id, label: r.label, dueDate: r.due_date ?? null, amountDueCents: r.amount_due_cents ?? 0,
-    status: r.status ?? "open",
-    allocationRules: safeParse(r.allocation_rules, []),
-    skippedMemberIds: safeParse(r.skipped_member_ids, []),
-    reconciliation: safeParse(r.reconciliation, null),
-    closedAt: r.closed_at ?? null, closedById: r.closed_by_id ?? null, createdAt: r.created_at,
-  }));
-  // Newest first here too: payments read a page at a time come in id order.
-  data.payments = (payRows ?? []).map(r => ({
-    id: r.id, periodId: r.period_id, memberId: r.member_id, amountCents: r.amount_cents ?? 0,
-    date: r.date, postingStatus: r.posting_status, recordedById: r.recorded_by_id, recordedAt: r.recorded_at,
-  })).sort((a, b) => String(b.recordedAt).localeCompare(String(a.recordedAt)));
-  data.assessments = (assRows.rows ?? []).map(r => ({
-    id: r.id, label: r.label, amountCents: r.amount_cents ?? 0, dueDate: r.due_date ?? null,
-    memberIds: safeParse(r.member_ids, ["all"]), createdAt: r.created_at,
-  }));
+  data.periods = (perRows.rows ?? []).map(periodFromRow);
+  data.payments = paymentsFromRows(payRows);
+  data.assessments = (assRows.rows ?? []).map(assessmentFromRow);
   boardGroupId = setRows.rows?.[0]?.value ?? "";
 }
 
@@ -656,54 +579,25 @@ function getDemoData() {
 
 // ── Period helpers ─────────────────────────────────────────────────────────
 function getPeriodPayments(periodId) {
-  return paymentsByPeriod.get(periodId) ?? [];
+  return paymentsIndex.byPeriod.get(periodId) ?? [];
 }
 
 function getMemberPayments(periodId, memberId) {
-  return paymentsByPeriodMember.get(periodId)?.get(memberId) ?? [];
-}
-
-function getDuesMembers() {
-  return members.filter(isDuesEligibleMember);
-}
-
-function getSkippedMemberIds(period) {
-  return Array.isArray(period?.skippedMemberIds) ? period.skippedMemberIds : [];
-}
-
-function isMemberSkipped(period, memberId) {
-  return getSkippedMemberIds(period).includes(memberId);
-}
-
-function getBillableMembers(period) {
-  const skipped = new Set(getSkippedMemberIds(period));
-  return getDuesMembers().filter(m => !skipped.has(m.id));
+  return paymentsIndex.byPeriodMember.get(periodId)?.get(memberId) ?? [];
 }
 
 function getMemberStatus(memberId, period) {
-  const pmts = getMemberPayments(period.id, memberId);
-  const totalPaid = pmts.reduce((s, p) => s + Number(p.amountCents), 0);
-  return memberDuesStatus({
-    totalPaidCents: totalPaid,
-    amountDueCents: period.amountDueCents,
-    dueDate: period.dueDate,
-    skipped: isMemberSkipped(period, memberId),
-    today: hubToday(),
-  });
+  return memberStatusInPeriod(paymentsIndex, period, memberId, hubToday());
 }
 
 let _statsCache = { key: null, stats: null };
 
 function getPeriodStats(period) {
   const pmts = getPeriodPayments(period.id);
-  const billableMembers = getBillableMembers(period);
   const skippedKey = getSkippedMemberIds(period).join(",");
   const key = `${period.id}:${pmts.length}:${members.length}:${skippedKey}`;
   if (_statsCache.key === key) return _statsCache.stats;
-  const paidCount      = billableMembers.filter(m => getMemberStatus(m.id, period).status === "paid").length;
-  const totalCollected = pmts.reduce((s, p) => s + Number(p.amountCents), 0);
-  const totalExpected  = billableMembers.length * Number(period.amountDueCents);
-  const stats = { paidCount, totalMembers: billableMembers.length, totalCollected, totalExpected };
+  const stats = periodStats(paymentsIndex, period, members, hubToday());
   _statsCache = { key, stats };
   return stats;
 }
@@ -717,7 +611,7 @@ function render() {
 
 function populatePeriodSelect() {
   const sel = document.getElementById("period-select");
-  const sorted = [...data.periods].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const sorted = periodsNewestFirst(data.periods);
   if (!sorted.length) {
     sel.innerHTML = `<option value="">&#x2014; no periods yet &#x2014;</option>`;
     selectedPeriodId = null;
@@ -797,14 +691,11 @@ function renderMain() {
   }
 
   const stats  = getPeriodStats(period);
-  const pct    = stats.totalExpected > 0 ? Math.min(100, Math.round(100 * stats.totalCollected / stats.totalExpected)) : 0;
+  const pct    = collectedPct(stats);
   const locked = period.status !== "open";
   const closing = period.status === "closing";
 
-  const duesMembers = getDuesMembers();
-  const visibleMembers = amIBoard()
-    ? duesMembers
-    : duesMembers.filter(m => m.id === ME?.id && !isMemberSkipped(period, m.id));
+  const visibleMembers = rosterMembers(members, period, { board: amIBoard(), meId: ME?.id });
 
   const summaryActions = amIBoard() && period.status === "open"
     ? `<button class="btn btn-sm" style="margin-left:auto" onclick="openEditPeriodModal()">Edit</button>
@@ -928,7 +819,7 @@ function patchAfterPayment(memberId, period) {
   tr.outerHTML = buildMemberRow(m, period, period.status === "locked");
 
   const stats = getPeriodStats(period);
-  const pct = stats.totalExpected > 0 ? Math.min(100, Math.round(100 * stats.totalCollected / stats.totalExpected)) : 0;
+  const pct = collectedPct(stats);
   const elCollected = document.getElementById("stat-collected");
   const elPaidCount = document.getElementById("stat-paid-count");
   const elProgress  = document.getElementById("progress-fill");
@@ -975,8 +866,9 @@ window.submitNewPeriod = async function() {
   const label  = document.getElementById("f-label").value.trim();
   const amountCents = toCents(document.getElementById("f-amount").value);
   const due    = document.getElementById("f-due").value;
-  if (!label)               { document.getElementById("f-label").focus(); return; }
-  if (!Number.isInteger(amountCents) || amountCents < 0) { document.getElementById("f-amount").focus(); return; }
+  const form = { label, amountCents, due };
+  const problem = periodFormProblem(form);
+  if (problem) { document.getElementById(problem === "label" ? "f-label" : "f-amount").focus(); return; }
 
   const dialog = modalEl;
   const btn = dialog?.querySelector(".btn-primary");
@@ -987,13 +879,8 @@ window.submitNewPeriod = async function() {
   let created;
   let note = "";
   try {
-    const result = await finance("periods", {
-      action: "create", id, label, due_date: due || null, amount_due_cents: amountCents,
-    });
-    created = {
-      id, label, dueDate: due || null, amountDueCents: amountCents,
-      status: "open", allocationRules: [], skippedMemberIds: [], reconciliation: null, createdAt: result.created_at,
-    };
+    const result = await finance("periods", createPeriodRequest(id, form));
+    created = createdPeriod(id, form, result.created_at);
   } catch (e) {
     console.error(e);
     let stored = null;
@@ -1010,12 +897,8 @@ window.submitNewPeriod = async function() {
       return;
     }
     // An earlier attempt landed: run the success path once, with what is stored.
-    created = {
-      id, label: stored.label, dueDate: stored.due_date ?? null, amountDueCents: stored.amount_due_cents ?? 0,
-      status: stored.status ?? "open", allocationRules: safeParse(stored.allocation_rules, []),
-      skippedMemberIds: safeParse(stored.skipped_member_ids, []), reconciliation: null, createdAt: stored.created_at,
-    };
-    if (created.label !== label || created.dueDate !== (due || null) || Number(created.amountDueCents) !== amountCents) {
+    created = createdPeriodFromRow(id, stored);
+    if (savedAsFirstEntered(created, form, "amountDueCents")) {
       note = "Saved as first entered — check it and update what changed.";
     }
   }
@@ -1072,10 +955,7 @@ window.submitEditPeriod = async function(periodId) {
   const newAmountCents = Number.isInteger(amountCents) ? amountCents : period.amountDueCents;
   const prev = { ...period };
   try {
-    await finance("periods", {
-      action: "update", id: period.id, label,
-      amount_due_cents: newAmountCents, due_date: due || null,
-    });
+    await finance("periods", updatePeriodRequest(period.id, { label, amountCents: newAmountCents, due }));
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = "Save"; }
     console.error(e);
@@ -1136,13 +1016,10 @@ window.deletePeriod = async function() {
 window.closePeriod = async function() {
   const period = data.periods.find(p => p.id === selectedPeriodId);
   if (!period) return;
-  const overdueCount = getBillableMembers(period).filter(m => {
-    const { status } = getMemberStatus(m.id, period);
-    return status !== "paid";
-  }).length;
+  const overdueCount = unpaidCount(paymentsIndex, period, members, hubToday());
   const confirmed = await hubConfirm({
     message: `Close period "${period.label}"?`,
-    description: `${overdueCount > 0 ? `${overdueCount} member(s) have not fully paid. ` : ""}Closing locks the period against further edits. Reserve fund entries have already been posted as payments were recorded.`,
+    description: closePeriodDescription(overdueCount),
     confirmLabel: "Close Period",
   });
   if (!confirmed) return;
@@ -1169,13 +1046,7 @@ window.closePeriod = async function() {
     // notification: a closed period's due date is spent, and this is the same
     // ref `dues.period_opened` announced with, so the calendar rule can find
     // exactly the entry it made. A mismatch would silently retract nothing.
-    await publishEvent("dues.period_closed", period.id, {
-      source_ref_id: periodSourceRefId(period.id),
-      label: period.label,
-      due_date: period.dueDate ?? null,
-      reason: "closed",
-      closed_at: result.closed_at,
-    });
+    await publishEvent("dues.period_closed", period.id, periodClosedPayload(period, "closed", { closed_at: result.closed_at }));
     openReconModal(period);
   } catch (e) { console.error(e); }
 };
@@ -1183,10 +1054,7 @@ window.closePeriod = async function() {
 window.toggleMemberSkipped = async function(memberId) {
   const period = data.periods.find(p => p.id === selectedPeriodId);
   if (!period || period.status !== "open") return;
-  const skipped = new Set(getSkippedMemberIds(period));
-  if (skipped.has(memberId)) skipped.delete(memberId);
-  else skipped.add(memberId);
-  const skippedMemberIds = [...skipped].filter(id => membersMap.has(id));
+  const skippedMemberIds = toggledSkippedIds(period, memberId, membersMap);
   try {
     const result = await finance("periods", {
       action: "set_skipped_members", id: period.id, member_ids: skippedMemberIds,
@@ -1230,7 +1098,7 @@ window.openRecordPaymentModal = function(memberId) {
   if (!period) return;
   const member = membersMap.get(memberId);
   const { totalPaid } = getMemberStatus(memberId, period);
-  const remaining = Math.max(0, Number(period.amountDueCents) - totalPaid);
+  const remaining = remainingCents(period, totalPaid);
   const noFunds = !period.allocationRules?.length;
   openModal(`
     <h2>Record Payment &#x2014; ${esc(member?.name ?? memberId)}</h2>
@@ -1262,8 +1130,8 @@ window.openRecordPaymentModal = function(memberId) {
 window.submitPayment = async function(memberId, periodId) {
   const amountCents = toCents(document.getElementById("f-pay-amount").value);
   const date   = document.getElementById("f-pay-date").value;
-  if (!Number.isInteger(amountCents) || amountCents <= 0) { document.getElementById("f-pay-amount").focus(); return; }
-  if (!date) { document.getElementById("f-pay-date").focus(); return; }
+  const problem = paymentFormProblem({ amountCents, date });
+  if (problem) { document.getElementById(problem === "amount" ? "f-pay-amount" : "f-pay-date").focus(); return; }
   const period = data.periods.find(p => p.id === periodId);
   if (!period) { closeModal(); hubAlert("This period has been removed."); return; }
 
@@ -1280,10 +1148,7 @@ window.submitPayment = async function(memberId, periodId) {
   let result;
   let note = "";
   try {
-    result = await finance("payments", {
-      action: "create", id: payment.id, period_id: payment.periodId,
-      member_id: memberId, amount_cents: amountCents, date,
-    });
+    result = await finance("payments", createPaymentRequest(payment));
   } catch (e) {
     console.error(e);
     // Unknown outcome, or a 409 (closed period, or this id already stored with
@@ -1316,16 +1181,10 @@ window.submitPayment = async function(memberId, periodId) {
   if (modalEl === dialog) closeModal();
   if (note) hubAlert(note);
   try {
-    addPaymentToIndex(payment);
+    addPaymentToIndex(paymentsIndex, payment);
     if (period.id === selectedPeriodId) patchAfterPayment(memberId, period);
     else render();
-    await publishEvent("dues.payment_recorded", payment.id, {
-      period_id: payment.periodId,
-      period_label: period.label,
-      member_id: memberId,
-      amount_cents: payment.amountCents,
-      date: payment.date,
-    });
+    await publishEvent("dues.payment_recorded", payment.id, paymentRecordedPayload(payment, period));
   } catch (e) { console.error(e); }
   // The hub's warning text goes to the console; the page says it in its own words.
   if (result.warning) { console.warn(result.warning); hubAlert("The payment was saved; posting it to the reserve funds is still pending."); }
@@ -1346,7 +1205,7 @@ window.deletePayment = async function(paymentId) {
   if (!confirmed) return;
   const dropLocally = () => {
     data.payments = data.payments.filter(p => p.id !== paymentId);
-    removePaymentFromIndex(paymentId, periodId, memberId);
+    removePaymentFromIndex(paymentsIndex, paymentId, periodId, memberId);
     if (period && period.id === selectedPeriodId) {
       patchAfterPayment(memberId, period);
     } else {
@@ -1468,7 +1327,7 @@ window.removeAllocRule = function(idx) {
 
 window.updateAllocRule = function(idx, field, value) {
   if (!window._workingRules?.[idx]) return;
-  window._workingRules[idx][field] = field === "basisPoints" ? Math.round(Number(value) * 100) : value;
+  setAllocRuleField(window._workingRules[idx], field, value);
   const total = allocTotal(window._workingRules);
   const el = document.getElementById("alloc-total");
   if (el) {
@@ -1484,12 +1343,9 @@ window.saveAllocRules = async function() {
   const btn = modalEl?.querySelector(".btn-primary");
   if (btn) { btn.disabled = true; btn.textContent = "Saving…"; }
   try {
-    const rules = (window._workingRules ?? []).filter(r => r.fundId && r.basisPoints > 0);
-    if (rules.length && allocTotal(rules) !== 100) throw userError("Allocation rules must total exactly 100%");
-    const result = await finance("periods", {
-      action: "set_allocations", id: period.id,
-      allocation_rules: rules.map(r => ({ fund_id: r.fundId, basis_points: r.basisPoints })),
-    });
+    const rules = allocRulesToSave(window._workingRules);
+    if (allocRulesIncomplete(rules)) throw userError("Allocation rules must total exactly 100%");
+    const result = await finance("periods", setAllocationsRequest(period.id, rules));
     period.allocationRules = result.allocation_rules;
     window._workingRules = null;
     window._allocPeriodId = null;
@@ -1568,8 +1424,8 @@ window.submitNewAssessment = async function() {
   const label  = document.getElementById("f-ass-label").value.trim();
   const amountCents = toCents(document.getElementById("f-ass-amount").value);
   const due    = document.getElementById("f-ass-due").value;
-  if (!label)                { document.getElementById("f-ass-label").focus(); return; }
-  if (!Number.isInteger(amountCents) || amountCents <= 0) { document.getElementById("f-ass-amount").focus(); return; }
+  const problem = assessmentFormProblem({ label, amountCents });
+  if (problem) { document.getElementById(problem === "label" ? "f-ass-label" : "f-ass-amount").focus(); return; }
 
   const dialog = modalEl;
   const btn = dialog?.querySelector(".btn-primary");
@@ -1580,10 +1436,8 @@ window.submitNewAssessment = async function() {
   let created = { id, label, amountCents, dueDate: due || null, memberIds: ["all"], createdAt: new Date().toISOString() };
   let note = "";
   try {
-    await db(
-      "INSERT INTO app_dues_contributions__assessments (id, label, amount_cents, due_date, member_ids, visibility, created_by, created_at) VALUES (?,?,?,?,'[\"all\"]','everyone',?,?)",
-      [id, label, amountCents, due || null, "", created.createdAt],
-    );
+    const { sql, params } = insertAssessment(created);
+    await db(sql, params);
   } catch (e) {
     console.error(e);
     let stored = null;
@@ -1600,11 +1454,8 @@ window.submitNewAssessment = async function() {
       return;
     }
     // An earlier attempt landed: run the success path once, with what is stored.
-    created = {
-      id, label: stored.label, amountCents: stored.amount_cents ?? 0, dueDate: stored.due_date ?? null,
-      memberIds: safeParse(stored.member_ids, ["all"]), createdAt: stored.created_at,
-    };
-    if (created.label !== label || Number(created.amountCents) !== amountCents || created.dueDate !== (due || null)) {
+    created = assessmentFromRow(stored);
+    if (savedAsFirstEntered(created, { label, amountCents, due }, "amountCents")) {
       // Assessments have no edit screen: the fix is delete and record again.
       note = "Saved as first entered — check it, and delete and record it again if it’s wrong.";
     }
@@ -1680,8 +1531,7 @@ async function firstLoad() {
   }
   rebuildIndexes();
   if (data.periods.length) {
-    selectedPeriodId = [...data.periods]
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0].id;
+    selectedPeriodId = periodsNewestFirst(data.periods)[0].id;
   }
   render();
   handleDeepLink();

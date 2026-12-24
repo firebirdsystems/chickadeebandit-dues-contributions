@@ -269,3 +269,269 @@ export function makeRowReader(whole, page, size = 1000) {
     }
   };
 }
+
+// ── Page logic ───────────────────────────────────────────────────────────────
+// What index.html decides, writes and adds up, with the page's state passed in.
+
+// ── Money and dates ──────────────────────────────────────────────────────────
+export function fmtDollars(cents) {
+  if (cents == null || cents === "") return "—";
+  const n = Number(cents);
+  if (!Number.isFinite(n)) return "—";
+  return (n / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+}
+export function toCents(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? Math.round(amount * 100) : NaN;
+}
+export function centsInput(cents) { return (Number(cents ?? 0) / 100).toFixed(2); }
+export function fmtDate(iso) {
+  if (!iso) return "—";
+  const [y, m, d] = iso.split("-");
+  return `${m}/${d}/${y}`;
+}
+
+// ── Stored rows as the page holds them ───────────────────────────────────────
+/** Everything about a period that can change after it was created. */
+export function periodFields(row) {
+  return {
+    label: row.label, dueDate: row.due_date ?? null, amountDueCents: row.amount_due_cents ?? 0,
+    status: row.status ?? "open",
+    allocationRules: safeParse(row.allocation_rules, []),
+    skippedMemberIds: safeParse(row.skipped_member_ids, []),
+    reconciliation: safeParse(row.reconciliation, null),
+    closedAt: row.closed_at ?? null, closedById: row.closed_by_id ?? null,
+  };
+}
+
+export function periodFromRow(r) {
+  return { id: r.id, ...periodFields(r), createdAt: r.created_at };
+}
+
+/** Newest first here too: payments read a page at a time come in id order. */
+export function paymentsFromRows(rows) {
+  return (rows ?? []).map(r => ({
+    id: r.id, periodId: r.period_id, memberId: r.member_id, amountCents: r.amount_cents ?? 0,
+    date: r.date, postingStatus: r.posting_status, recordedById: r.recorded_by_id, recordedAt: r.recorded_at,
+  })).sort((a, b) => String(b.recordedAt).localeCompare(String(a.recordedAt)));
+}
+
+export function assessmentFromRow(r) {
+  return {
+    id: r.id, label: r.label, amountCents: r.amount_cents ?? 0, dueDate: r.due_date ?? null,
+    memberIds: safeParse(r.member_ids, ["all"]), createdAt: r.created_at,
+  };
+}
+
+/** Periods newest first: the order of the picker, whose first is opened. */
+export function periodsNewestFirst(periods) {
+  return [...periods].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+// ── Payment index ────────────────────────────────────────────────────────────
+/** periodId → Payment[], and periodId → Map(memberId → Payment[]). */
+export function indexPayments(payments) {
+  const index = { byPeriod: new Map(), byPeriodMember: new Map() };
+  for (const p of payments) addPaymentToIndex(index, p);
+  return index;
+}
+
+export function addPaymentToIndex({ byPeriod, byPeriodMember }, payment) {
+  const { periodId, memberId } = payment;
+  if (!byPeriod.has(periodId)) byPeriod.set(periodId, []);
+  byPeriod.get(periodId).push(payment);
+  if (!byPeriodMember.has(periodId)) byPeriodMember.set(periodId, new Map());
+  const byMember = byPeriodMember.get(periodId);
+  if (!byMember.has(memberId)) byMember.set(memberId, []);
+  byMember.get(memberId).push(payment);
+}
+
+export function removePaymentFromIndex({ byPeriod, byPeriodMember }, paymentId, periodId, memberId) {
+  const periodList = byPeriod.get(periodId);
+  if (periodList) {
+    const i = periodList.findIndex(p => p.id === paymentId);
+    if (i !== -1) periodList.splice(i, 1);
+  }
+  const memberList = byPeriodMember.get(periodId)?.get(memberId);
+  if (memberList) {
+    const i = memberList.findIndex(p => p.id === paymentId);
+    if (i !== -1) memberList.splice(i, 1);
+  }
+}
+
+// ── Who owes what ────────────────────────────────────────────────────────────
+export function getSkippedMemberIds(period) {
+  return Array.isArray(period?.skippedMemberIds) ? period.skippedMemberIds : [];
+}
+
+export function billableMembers(members, period) {
+  const skipped = new Set(getSkippedMemberIds(period));
+  return members.filter(isDuesEligibleMember).filter(m => !skipped.has(m.id));
+}
+
+/** The members whose rows are drawn: all for the Board, otherwise your own unless you are skipped. */
+export function rosterMembers(members, period, { board, meId }) {
+  const duesMembers = members.filter(isDuesEligibleMember);
+  return board
+    ? duesMembers
+    : duesMembers.filter(m => m.id === meId && !getSkippedMemberIds(period).includes(m.id));
+}
+
+export function memberStatusInPeriod(index, period, memberId, today) {
+  const pmts = index.byPeriodMember.get(period.id)?.get(memberId) ?? [];
+  const totalPaid = pmts.reduce((s, p) => s + Number(p.amountCents), 0);
+  return memberDuesStatus({
+    totalPaidCents: totalPaid,
+    amountDueCents: period.amountDueCents,
+    dueDate: period.dueDate,
+    skipped: getSkippedMemberIds(period).includes(memberId),
+    today,
+  });
+}
+
+/** Billable members who have not paid a period in full: what closing it warns about. */
+export function unpaidCount(index, period, members, today) {
+  return billableMembers(members, period)
+    .filter(m => memberStatusInPeriod(index, period, m.id, today).status !== "paid").length;
+}
+
+export function periodStats(index, period, members, today) {
+  const pmts = index.byPeriod.get(period.id) ?? [];
+  const billable = billableMembers(members, period);
+  const paidCount      = billable.filter(m => memberStatusInPeriod(index, period, m.id, today).status === "paid").length;
+  const totalCollected = pmts.reduce((s, p) => s + Number(p.amountCents), 0);
+  const totalExpected  = billable.length * Number(period.amountDueCents);
+  return { paidCount, totalMembers: billable.length, totalCollected, totalExpected };
+}
+
+export function collectedPct(stats) {
+  return stats.totalExpected > 0 ? Math.min(100, Math.round(100 * stats.totalCollected / stats.totalExpected)) : 0;
+}
+
+/** What a member still owes: the amount a new payment starts from. */
+export function remainingCents(period, totalPaid) {
+  return Math.max(0, Number(period.amountDueCents) - totalPaid);
+}
+
+/** The skip list with one member added or taken off, leaving out anyone no longer in the household. */
+export function toggledSkippedIds(period, memberId, membersMap) {
+  const skipped = new Set(getSkippedMemberIds(period));
+  if (skipped.has(memberId)) skipped.delete(memberId);
+  else skipped.add(memberId);
+  return [...skipped].filter(id => membersMap.has(id));
+}
+
+export function closePeriodDescription(overdueCount) {
+  return `${overdueCount > 0 ? `${overdueCount} member(s) have not fully paid. ` : ""}Closing locks the period against further edits. Reserve fund entries have already been posted as payments were recorded.`;
+}
+
+// ── What the forms hold ──────────────────────────────────────────────────────
+/** The first field of a form that stops it being saved, or null. */
+export function periodFormProblem({ label, amountCents }) {
+  if (!label) return "label";
+  if (!Number.isInteger(amountCents) || amountCents < 0) return "amount";
+  return null;
+}
+export function paymentFormProblem({ amountCents, date }) {
+  if (!Number.isInteger(amountCents) || amountCents <= 0) return "amount";
+  if (!date) return "date";
+  return null;
+}
+export function assessmentFormProblem({ label, amountCents }) {
+  if (!label) return "label";
+  if (!Number.isInteger(amountCents) || amountCents <= 0) return "amount";
+  return null;
+}
+
+/** Whether a period or assessment stored by an earlier try differs from what the form holds now. */
+export function savedAsFirstEntered(created, { label, amountCents, due }, amountKey) {
+  return created.label !== label || created.dueDate !== (due || null) || Number(created[amountKey]) !== amountCents;
+}
+
+// ── What is sent and stored ──────────────────────────────────────────────────
+export function createPeriodRequest(id, { label, amountCents, due }) {
+  return { action: "create", id, label, due_date: due || null, amount_due_cents: amountCents };
+}
+export function updatePeriodRequest(id, { label, amountCents, due }) {
+  return { action: "update", id, label, amount_due_cents: amountCents, due_date: due || null };
+}
+
+/** A period just created, from the hub's answer. */
+export function createdPeriod(id, { label, amountCents, due }, createdAt) {
+  return {
+    id, label, dueDate: due || null, amountDueCents: amountCents,
+    status: "open", allocationRules: [], skippedMemberIds: [], reconciliation: null, createdAt,
+  };
+}
+
+/** The same, from the row an earlier try stored. */
+export function createdPeriodFromRow(id, stored) {
+  return {
+    id, label: stored.label, dueDate: stored.due_date ?? null, amountDueCents: stored.amount_due_cents ?? 0,
+    status: stored.status ?? "open", allocationRules: safeParse(stored.allocation_rules, []),
+    skippedMemberIds: safeParse(stored.skipped_member_ids, []), reconciliation: null, createdAt: stored.created_at,
+  };
+}
+
+export function createPaymentRequest(payment) {
+  return {
+    action: "create", id: payment.id, period_id: payment.periodId,
+    member_id: payment.memberId, amount_cents: payment.amountCents, date: payment.date,
+  };
+}
+
+/** One allocation rule with a field set from its input; a percentage is kept as basis points. */
+export function setAllocRuleField(rule, field, value) {
+  rule[field] = field === "basisPoints" ? Math.round(Number(value) * 100) : value;
+}
+
+/** The rules worth storing: those naming a fund and a share of the payment. */
+export function allocRulesToSave(rules) {
+  return (rules ?? []).filter(r => r.fundId && r.basisPoints > 0);
+}
+/** Rules may be left empty; otherwise they must share out all of every payment. */
+export function allocRulesIncomplete(rules) {
+  return !!rules.length && allocTotal(rules) !== 100;
+}
+export function setAllocationsRequest(periodId, rules) {
+  return {
+    action: "set_allocations", id: periodId,
+    allocation_rules: rules.map(r => ({ fund_id: r.fundId, basis_points: r.basisPoints })),
+  };
+}
+
+export function insertAssessment({ id, label, amountCents, dueDate, createdAt }) {
+  return {
+    sql: "INSERT INTO app_dues_contributions__assessments (id, label, amount_cents, due_date, member_ids, visibility, created_by, created_at) VALUES (?,?,?,?,'[\"all\"]','everyone',?,?)",
+    params: [id, label, amountCents, dueDate, "", createdAt],
+  };
+}
+
+// ── Event payloads ───────────────────────────────────────────────────────────
+export function periodOpenedPayload(period) {
+  return {
+    source_ref_id: periodSourceRefId(period.id),
+    label: period.label,
+    due_date: period.dueDate,
+    review_title: periodReviewTitle(period),
+    summary: periodDueSummary(period),
+  };
+}
+export function periodClosedPayload(period, reason, extra = {}) {
+  return {
+    source_ref_id: periodSourceRefId(period.id),
+    label: period.label,
+    due_date: period.dueDate ?? null,
+    reason,
+    ...extra,
+  };
+}
+export function paymentRecordedPayload(payment, period) {
+  return {
+    period_id: payment.periodId,
+    period_label: period.label,
+    member_id: payment.memberId,
+    amount_cents: payment.amountCents,
+    date: payment.date,
+  };
+}

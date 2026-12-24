@@ -5,3 +5,5 @@ package-lock.json
 
 .hub-sdk.js
 graft/
+.mutation/
+.stryker-tmp/

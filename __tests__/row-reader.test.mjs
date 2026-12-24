@@ -29,6 +29,7 @@ describe("makeRowReader", () => {
     const log = [];
     const read = makeRowReader(async () => { throw tooLarge(); }, pages(300, log));
     expect(await read()).toEqual(table);
+    expect(log[0][0]).toBe(""); // before any id, whatever letter or digit it starts with
     expect(log.slice(0, 3).map(([, limit]) => limit)).toEqual([1000, 500, 250]);
     expect(log.slice(2).every(([, limit]) => limit === 250)).toBe(true);
   });
@@ -39,5 +40,15 @@ describe("makeRowReader", () => {
     let asked = 0;
     await expect(makeRowReader(async () => { throw down; }, async () => { asked++; return []; })()).rejects.toBe(down);
     expect(asked).toBe(0);
+  });
+
+  it("fails as a whole when a later page fails, rather than answer with the rows so far", async () => {
+    const down = Object.assign(new Error("down"), { status: 503 });
+    const whole = async () => { throw tooLarge(); };
+    let asked = 0;
+    const read = makeRowReader(whole, async (after, limit) => { asked++; if (after) throw down; return table.slice(0, limit); });
+    await expect(read()).rejects.toBe(down);
+    expect(asked).toBe(2); // a smaller page would not help
+    await expect(makeRowReader(whole, () => Promise.reject(undefined))()).rejects.toBe(undefined);
   });
 });

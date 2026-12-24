@@ -24,6 +24,11 @@ describe("failureLine", () => {
   it("says neither removed nor changed when the re-read itself failed", () => {
     expect(failureLine(null, { ...words, found: null })).toBe("Couldn’t save the item — try again.");
     expect(failureLine(null, { ...words, found: null, guarded: true })).toBe("Couldn’t save the item — try again.");
+    // A 409 alone means "changed", but here nobody knows whether the row is still there.
+    expect(failureLine(err({ status: 409 }), { ...words, found: null, guarded: true })).toBe("Couldn’t save the item — try again.");
+  });
+  it("believes the re-read over a 404: a row that is still there was not removed", () => {
+    expect(failureLine(err({ status: 404 }), { ...words, found: true, guarded: true })).toBe("This item was changed by someone else — check it first.");
   });
   it("reads a 404 as removed and a bare 409 as changed when there is no re-read", () => {
     expect(failureLine(err({ status: 404 }), words)).toBe("This item has been removed.");
@@ -42,7 +47,7 @@ describe("failureLine", () => {
 
 describe("outcomeUnknown", () => {
   it("re-reads after no answer, a 400 or a 5xx other than 507", () => {
-    for (const e of [new TypeError("Failed to fetch"), err({ status: 400 }), err({ status: 500 }), err({ status: 503 })]) {
+    for (const e of [undefined, new TypeError("Failed to fetch"), err({ status: 400 }), err({ status: 500 }), err({ status: 503 })]) {
       expect(outcomeUnknown(e)).toBe(true);
     }
   });

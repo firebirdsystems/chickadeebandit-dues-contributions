@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import {
   canManageDues,
   todayStr,
@@ -31,6 +31,12 @@ testPrivilegedGateContract("canManageDues", canManageDues, {
 describe("todayStr", () => {
   it("returns an ISO YYYY-MM-DD date string", () => {
     expect(todayStr()).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+  afterEach(() => { vi.useRealTimers(); });
+  it("counts months from one and pads both month and day", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 2, 5, 23, 30));
+    expect(todayStr()).toBe("2026-03-05");
   });
 });
 
@@ -162,6 +168,11 @@ describe("wantsDueDateEntry", () => {
     expect(wantsDueDateEntry(null)).toBe(false);
   });
 
+  it("refuses a date with anything around it, which event_date would not accept", () => {
+    expect(wantsDueDateEntry({ ...open, dueDate: "2026-05-15T09:00" })).toBe(false);
+    expect(wantsDueDateEntry({ ...open, dueDate: "on 2026-05-15" })).toBe(false);
+  });
+
   it("refuses a locked period — a closed period's deadline is spent", () => {
     expect(wantsDueDateEntry({ ...open, status: "locked" })).toBe(false);
   });
@@ -184,6 +195,7 @@ describe("dueDateRetractionReason", () => {
   it("names the transition out of wanting an entry", () => {
     expect(dueDateRetractionReason(open, { ...open, status: "locked" })).toBe("closed");
     expect(dueDateRetractionReason(open, { ...open, dueDate: "" })).toBe("due_date_cleared");
+    expect(dueDateRetractionReason(open, null)).toBe("due_date_cleared");
   });
 });
 
@@ -194,6 +206,11 @@ describe("dueDateInputsChanged", () => {
     expect(dueDateInputsChanged(open, { ...open, dueDate: "2026-05-20" })).toBe(true);
     expect(dueDateInputsChanged(open, { ...open, status: "locked" })).toBe(true);
     expect(dueDateInputsChanged(null, open)).toBe(true);
+  });
+
+  it("takes a missing date and an empty one as the same", () => {
+    expect(dueDateInputsChanged({ ...open, dueDate: null }, { ...open, dueDate: "" })).toBe(false);
+    expect(dueDateInputsChanged({ ...open, dueDate: "" }, { ...open, dueDate: undefined })).toBe(false);
   });
 
   it("is false for a cosmetic edit that cannot move the entry", () => {
@@ -207,6 +224,10 @@ describe("periodReviewTitle / periodDueSummary", () => {
 
   it("names the period and nothing else", () => {
     expect(periodReviewTitle(period)).toBe("May 2026 dues due");
+  });
+
+  it("still reads as a sentence with no period to name", () => {
+    expect(periodDueSummary(null)).toMatch(/^Dues for this period are due\./);
   });
 
   it("never leaks per-member money into the calendar payload", () => {
